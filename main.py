@@ -687,6 +687,35 @@ def exportar_todas(empresa: str):
     return StreamingResponse(iter([out.getvalue()]), media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename=todas_{empresa}_{datetime.now().strftime('%Y%m%d')}.csv"})
 
+@app.get("/diagnostico-fuentes")
+def diagnostico_fuentes(q: str = "Financiera Qapaq", dias: int = 90):
+    """Muestra qué responde cada fuente de noticias desde este servidor."""
+    salida = {}
+    for nombre, url in {
+        "google": f"{GOOGLE_NEWS_BASE}{requests.utils.quote(q)}+when:{dias}d",
+        "bing":   BING_NEWS_BASE + requests.utils.quote(q),
+    }.items():
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=10)
+            items = []
+            try:
+                items = ET.fromstring(r.content).findall(".//item")
+            except Exception as e:
+                salida_parse = str(e)[:80]
+            else:
+                salida_parse = "ok"
+            salida[nombre] = {
+                "status": r.status_code, "url_final": r.url[:200],
+                "content_type": r.headers.get("content-type"), "bytes": len(r.content),
+                "parse": salida_parse, "items": len(items),
+                "fechas": [i.findtext("pubDate", "")[:16] for i in items[:5]],
+                "inicio": r.text[:200],
+            }
+        except Exception as e:
+            salida[nombre] = {"error": str(e)[:120]}
+    salida["bing_filtrado"] = len(buscar_bing_news(f'"{q}"', "prensa", 15, dias))
+    return salida
+
 @app.get("/empresas")
 def listar_empresas():
     return {"empresas": list(EMPRESAS_ALIAS.keys()), "umbral_claude": "todas las noticias"}
