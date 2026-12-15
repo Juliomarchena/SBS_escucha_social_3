@@ -6,7 +6,7 @@
   Flujo:
     1. RSS feeds peruanos  → obtiene noticias reales
     2. Claude API          → analiza sentimiento y riesgo
-    3. Claude Sonnet 4     → análisis consolidado de riesgo
+    3. Claude Sonnet       → análisis consolidado de riesgo
 
   Sin BERT — funciona en cualquier servidor con poca RAM
   Autor: Julio Marchena · MICROHELP
@@ -28,6 +28,8 @@ import os
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 ANTHROPIC_URL     = "https://api.anthropic.com/v1/messages"
+MODELO_RAPIDO      = os.getenv("MODELO_RAPIDO", "claude-haiku-4-5-20251001")
+MODELO_CONSOLIDADO = os.getenv("MODELO_CONSOLIDADO", "claude-sonnet-5-5")
 
 app = FastAPI(
     title="API Escucha Social SBS v4.2",
@@ -127,6 +129,7 @@ class EmpresaRequest(BaseModel):
     empresa: str
     max_articulos: int = 30
     ventana_contexto: int = 300
+    dias_atras: int = 30          # ventana de días que envía el slider del frontend
 
 class NoticiaAnalizada(BaseModel):
     titulo: str
@@ -165,6 +168,11 @@ class NoticiaResumen(BaseModel):
     score_riesgo: int
     razon_claude: str = ""
 
+class ResumenRequest(BaseModel):
+    titulo: str
+    contexto: str = ""
+    razon_claude: str = ""
+
 class ConsolidadoRequest(BaseModel):
     empresa: str
     dias_ventana: int = 30
@@ -173,9 +181,11 @@ class ConsolidadoRequest(BaseModel):
 # ═══════════════════════════════════════════════════════
 # CAPA 1 — RSS
 # ═══════════════════════════════════════════════════════
-def buscar_google_news(query: str, categoria: str, max_items: int = 15) -> list[dict]:
+def buscar_google_news(query: str, categoria: str, max_items: int = 15, dias: int = 30) -> list[dict]:
     encontrados = []
-    q   = query.replace(" ", "+")
+    dias = max(1, min(int(dias or 30), 365))
+    # "when:Nd" le pide a Google News solo noticias de los últimos N días
+    q   = f"{query} when:{dias}d".replace(" ", "+")
     url = f"{GOOGLE_NEWS_BASE}{q}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=10)
@@ -203,14 +213,14 @@ def buscar_google_news(query: str, categoria: str, max_items: int = 15) -> list[
     return encontrados
 
 
-def obtener_articulos_google(alias: dict, max_art: int) -> list[dict]:
+def obtener_articulos_google(alias: dict, max_art: int, dias: int = 30) -> list[dict]:
     encontrados = []
     vistos      = set()
     por_cat     = max_art // 3
 
     for categoria, terminos in alias.items():
         for termino in terminos:
-            arts = buscar_google_news(termino, categoria, por_cat)
+            arts = buscar_google_news(termino, categoria, por_cat, dias)
             for art in arts:
                 if art["url"] not in vistos:
                     vistos.add(art["url"])
@@ -219,11 +229,11 @@ def obtener_articulos_google(alias: dict, max_art: int) -> list[dict]:
     return encontrados[:max_art]
 
 
-def obtener_articulos_rss(alias, max_art: int) -> list[dict]:
+def obtener_articulos_rss(alias, max_art: int, dias: int = 30) -> list[dict]:
     if isinstance(alias, dict):
-        return obtener_articulos_google(alias, max_art)
+        return obtener_articulos_google(alias, max_art, dias)
     terminos_dict = {"prensa": alias}
-    return obtener_articulos_google(terminos_dict, max_art)
+    return obtener_articulos_google(terminos_dict, max_art, dias)
 
 
 def extraer_texto_url(url: str) -> str:
@@ -274,7 +284,7 @@ Responde en español. La razón debe ser ejecutiva y directa."""
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }, json={
-            "model": "claude-haiku-4-5-20251001",
+            "model": MODELO_RAPIDO,
             "max_tokens": 150,
             "messages": [{"role": "user", "content": prompt}],
         }, timeout=20)
@@ -290,7 +300,8 @@ Responde en español. La razón debe ser ejecutiva y directa."""
 
 
 # ═══════════════════════════════════════════════════════
-# CAPA 3 — Claude Sonnet 4 (análisis consolidado)
+# CAPA 3 — Claude Sonnet (análisis consolidado)
+# claude-sonnet-4-20250514 fue retirado el 15-jun-2026 y devolvía error 404.
 # ═══════════════════════════════════════════════════════
 SYSTEM_PROMPT_CONSOLIDADO = """Eres un analista sénior de riesgo reputacional del sistema financiero peruano.
 Tu rol es analizar el CONJUNTO de noticias ya clasificadas sobre una entidad financiera y generar un informe consolidado de riesgo.
@@ -353,7 +364,7 @@ REGLAS:
 
 
 def ejecutar_analisis_consolidado(empresa: str, dias_ventana: int, noticias: list[NoticiaResumen]) -> dict:
-    """Llama a Claude Sonnet 4 con todas las noticias para análisis de patrones."""
+    """Llama a Claude Sonnet con todas las noticias para análisis de patrones."""
     if not ANTHROPIC_API_KEY:
         raise HTTPException(500, "ANTHROPIC_API_KEY no configurada")
 
@@ -369,7 +380,7 @@ def ejecutar_analisis_consolidado(empresa: str, dias_ventana: int, noticias: lis
         f'de los últimos {dias_ventana} días:\n\n{resumen}'
     )
 
-    print(f"\n[CONSOLIDADO] {empresa}: {len(noticias)} noticias → Claude Sonnet 4")
+    print(f"\n[CONSOLIDADO] {empresa}: {len(noticias)} noticias → {MODELO_CONSOLIDADO}")
 
     try:
         resp = requests.post(ANTHROPIC_URL, headers={
@@ -377,7 +388,7 @@ def ejecutar_analisis_consolidado(empresa: str, dias_ventana: int, noticias: lis
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }, json={
-            "model": "claude-sonnet-4-20250514",
+            "model": MODELO_CONSOLIDADO,
             "max_tokens": 4096,
             "system": SYSTEM_PROMPT_CONSOLIDADO,
             "messages": [{"role": "user", "content": user_prompt}],
@@ -425,7 +436,7 @@ def analizar_articulo(art: dict, terminos: list, ventana: int, empresa: str) -> 
     )
 
 
-def obtener_analisis(empresa: str, max_art: int, ventana: int) -> ResultadoAnalisis:
+def obtener_analisis(empresa: str, max_art: int, ventana: int, dias: int = 30) -> ResultadoAnalisis:
     alias_raw = EMPRESAS_ALIAS.get(empresa.lower(), None)
     if alias_raw is None:
         alias_raw = {
@@ -433,7 +444,7 @@ def obtener_analisis(empresa: str, max_art: int, ventana: int) -> ResultadoAnali
             "bvl":         [f"{empresa} BVL hecho importancia"],
             "regulatorio": [f"{empresa} SBS SMV sancion"],
         }
-    articulos = obtener_articulos_rss(alias_raw, max_art)
+    articulos = obtener_articulos_rss(alias_raw, max_art, dias)
 
     if not articulos:
         return ResultadoAnalisis(
@@ -479,15 +490,41 @@ def obtener_analisis(empresa: str, max_art: int, ventana: int) -> ResultadoAnali
 # ═══════════════════════════════════════════════════════
 @app.post("/analizar-empresa", response_model=ResultadoAnalisis)
 def analizar_empresa(req: EmpresaRequest):
-    return obtener_analisis(req.empresa, req.max_articulos, req.ventana_contexto)
+    return obtener_analisis(req.empresa, req.max_articulos, req.ventana_contexto, req.dias_atras)
 
 @app.post("/analisis-consolidado")
 def analisis_consolidado(req: ConsolidadoRequest):
     """Endpoint para análisis consolidado de riesgo.
-    Recibe las noticias ya analizadas y genera diagnóstico ejecutivo con Claude Sonnet 4."""
+    Recibe las noticias ya analizadas y genera diagnóstico ejecutivo con Claude Sonnet."""
     if len(req.noticias) == 0:
         raise HTTPException(400, "Se requiere al menos una noticia para el análisis consolidado")
     return ejecutar_analisis_consolidado(req.empresa, req.dias_ventana, req.noticias)
+
+@app.post("/resumir-noticia")
+def resumir_noticia(req: ResumenRequest):
+    """Resumen de 3 bullets de una noticia. Antes el frontend llamaba a Claude
+    directamente desde el navegador (sin clave), y siempre fallaba."""
+    if not ANTHROPIC_API_KEY:
+        raise HTTPException(500, "ANTHROPIC_API_KEY no configurada")
+    prompt = (f"Eres analista SBS Perú. Resume en 3 bullets ejecutivos esta noticia:\n"
+              f"TÍTULO: {req.titulo}\nCONTEXTO: {req.contexto[:1500]}\nRAZÓN: {req.razon_claude}\n\n"
+              f"3 bullets cortos en español.")
+    try:
+        resp = requests.post(ANTHROPIC_URL, headers={
+            "x-api-key": ANTHROPIC_API_KEY,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }, json={
+            "model": MODELO_RAPIDO,
+            "max_tokens": 300,
+            "messages": [{"role": "user", "content": prompt}],
+        }, timeout=30)
+    except Exception as e:
+        raise HTTPException(502, f"No se pudo contactar a Claude: {str(e)[:80]}")
+    if resp.status_code != 200:
+        print(f"[RESUMEN] Error API: {resp.status_code} {resp.text[:200]}")
+        raise HTTPException(502, f"Error Claude API: {resp.status_code}")
+    return {"resumen": resp.json()["content"][0]["text"].strip()}
 
 @app.get("/exportar-negativas/{empresa}")
 def exportar_negativas(empresa: str):
@@ -526,10 +563,11 @@ def health():
         "status": "ok", "version": "4.2", "arquitectura": "ligera",
         "capa_1": "RSS feeds peruanos (sin API key)",
         "capa_2": "Claude Haiku (analiza todas las noticias)",
-        "capa_3": "Claude Sonnet 4 (análisis consolidado de riesgo)",
+        "capa_3": f"{MODELO_CONSOLIDADO} (análisis consolidado de riesgo)",
+        "capa_4": "Resumen por noticia vía /resumir-noticia",
         "claude_disponible": bool(ANTHROPIC_API_KEY),
     }
 
 @app.get("/")
 def root():
-    return {"mensaje": "SBS Escucha Social v4.2 ✅ — RSS → Claude Haiku + Sonnet 4 (análisis consolidado)"}
+    return {"mensaje": "SBS Escucha Social v4.2 ✅ — RSS → Claude Haiku + Sonnet (análisis consolidado)"}
