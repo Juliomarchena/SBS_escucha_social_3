@@ -231,7 +231,9 @@ def buscar_google_news(query: str, categoria: str, max_items: int = 15, dias: in
     return encontrados
 
 
-BING_NEWS_BASE = "https://www.bing.com/news/search?format=rss&setlang=es&cc=PE&q="
+# mkt=es-PE fija el mercado peruano aunque el servidor esté en EE. UU.
+BING_NEWS_BASE = "https://www.bing.com/news/search?format=rss&mkt=es-PE&setlang=es&cc=PE&q="
+BING_POR_FECHA = "&qft=" + requests.utils.quote('sortbydate="1"')
 
 
 def normalizar(texto: str) -> str:
@@ -274,11 +276,18 @@ def buscar_bing_news(query: str, categoria: str, max_items: int = 15, dias: int 
     encontrados = []
     dias = max(1, min(int(dias or 30), 365))
     try:
-        resp = requests.get(BING_NEWS_BASE + requests.utils.quote(query), headers=HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return []
-        root  = ET.fromstring(resp.content)
-        items = root.findall(".//item")
+        # Dos pedidos: por relevancia y por fecha. Desde el servidor, Bing a veces
+        # devuelve solo notas antiguas por relevancia; ordenadas por fecha salen las recientes.
+        items, vistos_links = [], set()
+        for extra in ("", BING_POR_FECHA):
+            resp = requests.get(BING_NEWS_BASE + requests.utils.quote(query) + extra, headers=HEADERS, timeout=10)
+            if resp.status_code != 200:
+                continue
+            for it in ET.fromstring(resp.content).findall(".//item"):
+                link = it.findtext("link", "")
+                if link not in vistos_links:
+                    vistos_links.add(link)
+                    items.append(it)
         print(f"[Bing News] [{categoria}] '{query}': {len(items)} noticias")
         for item in items:
             pub_date = item.findtext("pubDate", "") or ""
@@ -713,7 +722,8 @@ def diagnostico_fuentes(q: str = "Financiera Qapaq", dias: int = 90):
             }
         except Exception as e:
             salida[nombre] = {"error": str(e)[:120]}
-    salida["bing_filtrado"] = len(buscar_bing_news(f'"{q}"', "prensa", 15, dias))
+    bing = buscar_bing_news(f'"{q}"', "prensa", 15, dias)
+    salida["bing_filtrado"] = [f'{b["fecha"]} | {b["fuente"]} | {b["titulo"][:80]}' for b in bing]
     return salida
 
 @app.get("/empresas")
