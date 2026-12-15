@@ -31,6 +31,19 @@ ANTHROPIC_URL     = "https://api.anthropic.com/v1/messages"
 MODELO_RAPIDO      = os.getenv("MODELO_RAPIDO", "claude-haiku-4-5-20251001")
 MODELO_CONSOLIDADO = os.getenv("MODELO_CONSOLIDADO", "claude-sonnet-5-5")
 
+
+def texto_de_respuesta(data: dict) -> str:
+    """Junta el texto de la respuesta de Claude.
+    Los modelos nuevos (Sonnet 5.5) devuelven primero un bloque de razonamiento
+    ("thinking") sin campo "text"; por eso no se puede leer content[0]["text"]."""
+    if data.get("stop_reason") == "refusal":
+        raise ValueError("Claude declinó responder esta solicitud")
+    partes = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
+    texto = "".join(partes).strip()
+    if not texto:
+        raise ValueError(f"respuesta sin texto (stop_reason={data.get('stop_reason')})")
+    return texto
+
 app = FastAPI(
     title="API Escucha Social SBS v4.2",
     description="RSS Peruanos + Claude para análisis de sentimiento financiero",
@@ -288,7 +301,7 @@ Responde en español. La razón debe ser ejecutiva y directa."""
             "max_tokens": 150,
             "messages": [{"role": "user", "content": prompt}],
         }, timeout=20)
-        texto  = resp.json()["content"][0]["text"].strip().replace("```json","").replace("```","")
+        texto  = texto_de_respuesta(resp.json()).replace("```json","").replace("```","")
         result = json.loads(texto)
         sentimiento = result.get("sentimiento", "NEUTRAL")
         score       = int(result.get("score_riesgo", 10))
@@ -389,16 +402,22 @@ def ejecutar_analisis_consolidado(empresa: str, dias_ventana: int, noticias: lis
             "content-type": "application/json",
         }, json={
             "model": MODELO_CONSOLIDADO,
-            "max_tokens": 4096,
+            # Sonnet 5.5 razona antes de responder y ese razonamiento usa tokens:
+            # con 4096 el JSON podía quedar cortado.
+            "max_tokens": 16000,
+            "output_config": {"effort": "medium"},
             "system": SYSTEM_PROMPT_CONSOLIDADO,
             "messages": [{"role": "user", "content": user_prompt}],
-        }, timeout=60)
+        }, timeout=180)
 
         if resp.status_code != 200:
             print(f"[CONSOLIDADO] Error API: {resp.status_code} {resp.text[:200]}")
             raise HTTPException(resp.status_code, f"Error Claude API: {resp.status_code}")
 
-        texto = resp.json()["content"][0]["text"].strip()
+        data = resp.json()
+        if data.get("stop_reason") == "max_tokens":
+            raise HTTPException(500, "La respuesta de Claude quedó incompleta; intente con menos noticias")
+        texto = texto_de_respuesta(data)
         texto_limpio = texto.replace("```json", "").replace("```", "").strip()
         resultado = json.loads(texto_limpio)
         print(f"[CONSOLIDADO] ✅ Nivel global: {resultado.get('nivel_riesgo_global', '?')}")
@@ -525,7 +544,10 @@ def resumir_noticia(req: ResumenRequest):
     if resp.status_code != 200:
         print(f"[RESUMEN] Error API: {resp.status_code} {resp.text[:200]}")
         raise HTTPException(502, f"Error Claude API: {resp.status_code}")
-    return {"resumen": resp.json()["content"][0]["text"].strip()}
+    try:
+        return {"resumen": texto_de_respuesta(resp.json())}
+    except ValueError as e:
+        raise HTTPException(502, f"Resumen no disponible: {e}")
 
 @app.get("/exportar-negativas/{empresa}")
 def exportar_negativas(empresa: str):
