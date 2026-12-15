@@ -508,7 +508,8 @@ def resumir_noticia(req: ResumenRequest):
         raise HTTPException(500, "ANTHROPIC_API_KEY no configurada")
     prompt = (f"Eres analista SBS Perú. Resume en 3 bullets ejecutivos esta noticia:\n"
               f"TÍTULO: {req.titulo}\nCONTEXTO: {req.contexto[:1500]}\nRAZÓN: {req.razon_claude}\n\n"
-              f"3 bullets cortos en español.")
+              f"Responde solo con 3 bullets cortos en español, en texto plano: sin títulos, sin negritas "
+              f"y sin fechas que no estén en el texto.")
     try:
         resp = requests.post(ANTHROPIC_URL, headers={
             "x-api-key": ANTHROPIC_API_KEY,
