@@ -17,7 +17,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import html
+import re
+import unicodedata
 import requests
 from bs4 import BeautifulSoup
 import xml.etree.ElementTree as ET
@@ -156,6 +160,7 @@ class NoticiaAnalizada(BaseModel):
     analizado_por: str
     razon_claude: str
     categoria: str
+    relevante: bool = True
 
 class ResultadoAnalisis(BaseModel):
     empresa: str
@@ -226,27 +231,115 @@ def buscar_google_news(query: str, categoria: str, max_items: int = 15, dias: in
     return encontrados
 
 
-def obtener_articulos_google(alias: dict, max_art: int, dias: int = 30) -> list[dict]:
+BING_NEWS_BASE = "https://www.bing.com/news/search?format=rss&setlang=es&cc=PE&q="
+
+
+def normalizar(texto: str) -> str:
+    """minúsculas y sin tildes, para comparar nombres ("Rímac" == "rimac")."""
+    t = unicodedata.normalize("NFD", (texto or "").lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn")
+
+
+PALABRAS_GENERICAS = {"financiera", "banco", "caja", "cmac", "peru", "sa", "saa", "s", "a",
+                      "de", "del", "la", "el", "los", "las", "y", "seguros", "afp", "edpyme",
+                      "cooperativa", "coopac"}
+
+
+def palabras_clave(nombre: str) -> list[str]:
+    """Palabras que identifican a la empresa: "Crediscotia Financiera" -> ["crediscotia"]."""
+    palabras = re.findall(r"\w+", normalizar(nombre))
+    claves = [p for p in palabras if p not in PALABRAS_GENERICAS]
+    return claves or palabras
+
+
+def menciona(texto: str, claves: list[str]) -> bool:
+    t = normalizar(texto)
+    return all(re.search(rf"\b{re.escape(c)}\b", t) for c in claves)
+
+
+def es_reciente(pub_date: str, dias: int) -> bool:
+    try:
+        fecha = parsedate_to_datetime(pub_date)
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        return fecha >= datetime.now(timezone.utc) - timedelta(days=dias)
+    except Exception:
+        return True   # si la fecha no se puede leer, no se descarta
+
+
+def buscar_bing_news(query: str, categoria: str, max_items: int = 15, dias: int = 30) -> list[dict]:
+    """Segunda fuente: Bing News indexa más medios peruanos (Gestión, La República,
+    Expreso, Ganamás) y trae un resumen de cada nota. No filtra por días, así que
+    se filtra aquí con la fecha de publicación."""
+    encontrados = []
+    dias = max(1, min(int(dias or 30), 365))
+    try:
+        resp = requests.get(BING_NEWS_BASE + requests.utils.quote(query), headers=HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return []
+        root  = ET.fromstring(resp.content)
+        items = root.findall(".//item")
+        print(f"[Bing News] [{categoria}] '{query}': {len(items)} noticias")
+        for item in items:
+            pub_date = item.findtext("pubDate", "") or ""
+            if not es_reciente(pub_date, dias):
+                continue
+            fuente = ""
+            for hijo in item:
+                if hijo.tag.lower().endswith("source"):
+                    fuente = hijo.text or ""
+            titulo = html.unescape(item.findtext("title", "") or "").strip()
+            descripcion = html.unescape(item.findtext("description", "") or "").strip()
+            encontrados.append({
+                "titulo":      titulo,
+                "fuente":      fuente or "Bing News",
+                "fecha":       pub_date[:16] if pub_date else datetime.now().strftime("%Y-%m-%d"),
+                "url":         (item.findtext("link", "") or "").strip(),
+                "descripcion": descripcion or titulo,
+                "categoria":   categoria,
+                "origen":      "bing",
+            })
+            if len(encontrados) >= max_items:
+                break
+    except Exception as e:
+        print(f"[WARN] Bing News [{categoria}]: {str(e)[:60]}")
+    return encontrados
+
+
+def obtener_articulos_google(alias: dict, max_art: int, dias: int = 30,
+                             nombre_requerido: str | None = None) -> list[dict]:
+    """Busca en Google News y Bing News. Si se da nombre_requerido (empresa escrita
+    a mano), de Bing solo se quedan las notas que nombran a la empresa en el titular
+    o el resumen. Google busca también dentro del cuerpo de la nota, así que sus
+    resultados pasan y luego Claude marca como no relevantes las que no tratan de ella."""
     encontrados = []
     vistos      = set()
-    por_cat     = max_art // 3
+    por_cat     = max(1, max_art // 3)
+    claves      = palabras_clave(nombre_requerido) if nombre_requerido else None
 
     for categoria, terminos in alias.items():
         for termino in terminos:
-            arts = buscar_google_news(termino, categoria, por_cat, dias)
+            arts = (buscar_google_news(termino, categoria, por_cat, dias)
+                    + buscar_bing_news(termino, categoria, por_cat, dias))
             for art in arts:
-                if art["url"] not in vistos:
-                    vistos.add(art["url"])
-                    encontrados.append(art)
+                # Google agrega " - Medio" al titular; se quita para detectar la misma nota en Bing
+                titulo_norm = re.sub(r"\W+", " ", normalizar(art["titulo"].rsplit(" - ", 1)[0])).strip()
+                if art["url"] in vistos or titulo_norm in vistos:
+                    continue
+                if claves and art.get("origen") == "bing" and not menciona(art["titulo"] + " " + art.get("descripcion", ""), claves):
+                    print(f"[FILTRO] Descartada (no menciona '{nombre_requerido}'): {art['titulo'][:60]}")
+                    continue
+                vistos.update({art["url"], titulo_norm})
+                encontrados.append(art)
 
     return encontrados[:max_art]
 
 
-def obtener_articulos_rss(alias, max_art: int, dias: int = 30) -> list[dict]:
+def obtener_articulos_rss(alias, max_art: int, dias: int = 30, nombre_requerido: str | None = None) -> list[dict]:
     if isinstance(alias, dict):
-        return obtener_articulos_google(alias, max_art, dias)
+        return obtener_articulos_google(alias, max_art, dias, nombre_requerido)
     terminos_dict = {"prensa": alias}
-    return obtener_articulos_google(terminos_dict, max_art, dias)
+    return obtener_articulos_google(terminos_dict, max_art, dias, nombre_requerido)
 
 
 def extraer_texto_url(url: str) -> str:
@@ -272,7 +365,7 @@ def buscar_contexto(texto: str, terminos: list[str], ventana: int) -> str:
 # ═══════════════════════════════════════════════════════
 def analizar_claude(titulo: str, contexto: str, empresa: str) -> tuple:
     if not ANTHROPIC_API_KEY:
-        return "NEUTRAL", 10, 0.5, "Claude no configurado — agregue ANTHROPIC_API_KEY"
+        return "NEUTRAL", 10, 0.5, "Claude no configurado — agregue ANTHROPIC_API_KEY", True
 
     prompt = f"""Eres analista de riesgo financiero de la SBS Perú.
 
@@ -281,7 +374,10 @@ TITULAR: {titulo}
 CONTEXTO: {contexto[:600]}
 
 Responde SOLO en este JSON exacto sin texto adicional:
-{{"sentimiento": "NEGATIVO", "score_riesgo": 65, "confianza": 0.85, "razon": "explicacion ejecutiva máximo 20 palabras"}}
+{{"relevante": true, "sentimiento": "NEGATIVO", "score_riesgo": 65, "confianza": 0.85, "razon": "explicacion ejecutiva máximo 20 palabras"}}
+
+"relevante" es false si la noticia NO trata sobre "{empresa}" (habla de otra
+entidad, de otro país, o solo la nombra de paso). Esas noticias no se cuentan.
 
 Escala de score_riesgo:
 - NEGATIVO 60-100: fraude, quiebra, sanción SBS, pérdidas graves, demanda judicial
@@ -298,7 +394,7 @@ Responde en español. La razón debe ser ejecutiva y directa."""
             "content-type": "application/json",
         }, json={
             "model": MODELO_RAPIDO,
-            "max_tokens": 150,
+            "max_tokens": 200,
             "messages": [{"role": "user", "content": prompt}],
         }, timeout=20)
         texto  = texto_de_respuesta(resp.json()).replace("```json","").replace("```","")
@@ -307,9 +403,10 @@ Responde en español. La razón debe ser ejecutiva y directa."""
         score       = int(result.get("score_riesgo", 10))
         confianza   = float(result.get("confianza", 0.8))
         razon       = result.get("razon", "")
-        return sentimiento, score, confianza, razon
+        relevante   = bool(result.get("relevante", True))
+        return sentimiento, score, confianza, razon, relevante
     except Exception as e:
-        return "NEUTRAL", 10, 0.5, f"Error Claude: {str(e)[:60]}"
+        return "NEUTRAL", 10, 0.5, f"Error Claude: {str(e)[:60]}", True
 
 
 # ═══════════════════════════════════════════════════════
@@ -443,8 +540,8 @@ def analizar_articulo(art: dict, terminos: list, ventana: int, empresa: str) -> 
     contexto = buscar_contexto(texto, terminos, ventana)
 
     print(f"[Claude] Analizando: '{art['titulo'][:60]}'")
-    sentimiento, score, confianza, razon = analizar_claude(art["titulo"], contexto, empresa)
-    print(f"[Claude] → {sentimiento} score={score}")
+    sentimiento, score, confianza, razon, relevante = analizar_claude(art["titulo"], contexto, empresa)
+    print(f"[Claude] → {sentimiento} score={score} relevante={relevante}")
 
     return NoticiaAnalizada(
         titulo=art["titulo"], fuente=art["fuente"], fecha=art["fecha"],
@@ -452,18 +549,26 @@ def analizar_articulo(art: dict, terminos: list, ventana: int, empresa: str) -> 
         sentimiento=sentimiento, score_riesgo=score,
         score_confianza=confianza, analizado_por="Claude",
         razon_claude=razon, categoria=art.get("categoria", "prensa"),
+        relevante=relevante,
     )
 
 
 def obtener_analisis(empresa: str, max_art: int, ventana: int, dias: int = 30) -> ResultadoAnalisis:
-    alias_raw = EMPRESAS_ALIAS.get(empresa.lower(), None)
+    alias_raw = EMPRESAS_ALIAS.get(empresa.lower().strip(), None)
+    nombre_requerido = None
     if alias_raw is None:
+        # Empresa libre: el nombre va entre comillas para que el buscador lo exija
+        # tal cual, y luego se descartan las notas que no lo mencionan.
+        nombre = empresa.strip()
+        nombre_requerido = nombre
+        nucleo = " ".join(w for w in nombre.split() if normalizar(w) not in PALABRAS_GENERICAS) or nombre
+        prensa = [f'"{nombre}"'] + ([f'"{nucleo}" Peru'] if nucleo != nombre else [])
         alias_raw = {
-            "prensa":      [f"{empresa} Peru"],
-            "bvl":         [f"{empresa} BVL hecho importancia"],
-            "regulatorio": [f"{empresa} SBS SMV sancion"],
+            "prensa":      prensa,
+            "bvl":         [f'"{nombre}" BVL OR acciones OR bonos OR utilidades'],
+            "regulatorio": [f'"{nombre}" SBS OR SMV OR Indecopi OR sanción OR multa'],
         }
-    articulos = obtener_articulos_rss(alias_raw, max_art, dias)
+    articulos = obtener_articulos_rss(alias_raw, max_art, dias, nombre_requerido)
 
     if not articulos:
         return ResultadoAnalisis(
@@ -483,6 +588,9 @@ def obtener_analisis(empresa: str, max_art: int, ventana: int, dias: int = 30) -
 
     for art in articulos:
         n = analizar_articulo(art, terminos, ventana, empresa)
+        if not n.relevante:
+            print(f"[FILTRO] Claude: no trata sobre {empresa}: {n.titulo[:60]}")
+            continue
         noticias.append(n)
         if n.sentimiento == "POSITIVO": pos += 1
         elif n.sentimiento == "NEGATIVO": neg += 1
@@ -491,7 +599,10 @@ def obtener_analisis(empresa: str, max_art: int, ventana: int, dias: int = 30) -
 
     total      = len(noticias)
     score_prom = round(scores / total, 2) if total else 0
-    nivel      = "ALTO" if score_prom >= 40 else "MEDIO" if score_prom >= 15 else "BAJO"
+    # Una noticia NEUTRAL puntúa 10-25: no debe bastar para encender alerta MEDIA.
+    nivel      = "ALTO" if score_prom >= 40 else "MEDIO" if score_prom >= 26 else "BAJO"
+    if total == 0:
+        nivel = "SIN DATOS"
 
     print(f"\n[FIN] {empresa}: {total} noticias | Alerta={nivel}")
 
@@ -499,7 +610,7 @@ def obtener_analisis(empresa: str, max_art: int, ventana: int, dias: int = 30) -
         empresa=empresa, fecha_analisis=datetime.now().strftime("%Y-%m-%d %H:%M"),
         total_menciones=total, noticias_positivas=pos, noticias_negativas=neg,
         noticias_neutrales=neu, score_riesgo_promedio=score_prom, nivel_alerta=nivel,
-        fuentes_consultadas=list(set(a["fuente"] for a in articulos)),
+        fuentes_consultadas=list(set(n.fuente for n in noticias)),
         analizadas_bert=0, escaladas_claude=total, noticias=noticias,
     )
 
