@@ -202,15 +202,20 @@ class ConsolidadoRequest(BaseModel):
 def buscar_google_news(query: str, categoria: str, max_items: int = 15, dias: int = 30) -> list[dict]:
     encontrados = []
     dias = max(1, min(int(dias or 30), 365))
-    # "when:Nd" le pide a Google News solo noticias de los últimos N días
-    q   = f"{query} when:{dias}d".replace(" ", "+")
-    url = f"{GOOGLE_NEWS_BASE}{q}"
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return []
-        root  = ET.fromstring(resp.content)
-        items = root.findall(".//item")
+        # Dos pedidos: con "when:Nd" (Google filtra por días) y sin él (Google devuelve
+        # sus 100 notas más relevantes y se filtran aquí por fecha). Con nombres entre
+        # comillas, "when:" a veces omite notas que sí son del periodo.
+        items, links = [], set()
+        for q in (f"{query} when:{dias}d", query):
+            resp = requests.get(GOOGLE_NEWS_BASE + q.replace(" ", "+"), headers=HEADERS, timeout=10)
+            if resp.status_code != 200:
+                continue
+            for it in ET.fromstring(resp.content).findall(".//item"):
+                link = it.findtext("link", "")
+                if link not in links and es_reciente(it.findtext("pubDate", "") or "", dias):
+                    links.add(link)
+                    items.append(it)
         print(f"[Google News] [{categoria}] '{query}': {len(items)} noticias")
         for item in items[:max_items]:
             titulo     = item.findtext("title", "") or ""
@@ -389,7 +394,8 @@ Responde SOLO en este JSON exacto sin texto adicional:
 entidad, de otro país, o solo la nombra de paso). Esas noticias no se cuentan.
 
 Escala de score_riesgo:
-- NEGATIVO 60-100: fraude, quiebra, sanción SBS, pérdidas graves, demanda judicial
+- NEGATIVO 95-100: intervención, disolución, liquidación o quiebra de la entidad
+- NEGATIVO 60-94: fraude, sanción SBS, pérdidas graves, demanda judicial
 - NEGATIVO 30-59: mora elevada, caída utilidades, problemas operativos
 - NEUTRAL  10-25: cambios directivos, eventos informativos sin impacto claro
 - POSITIVO 0-5:   utilidades récord, expansión, inversión nueva
